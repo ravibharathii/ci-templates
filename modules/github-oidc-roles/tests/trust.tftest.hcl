@@ -77,3 +77,33 @@ run "a_wildcard_repository_is_rejected" {
 
   expect_failures = [var.github_repository]
 }
+
+# A repository with immutable subjects (owner and repository IDs in `sub`) passes its prefix,
+# as `gh api repos/<owner>/<repo>/actions/oidc/customization/sub` prints it.
+run "immutable_subject_prefix" {
+  command = plan
+
+  variables {
+    subject_prefix = "repo:octo@1/sample@2"
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role.ci["plan"].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == ["repo:octo@1/sample@2:pull_request", "repo:octo@1/sample@2:ref:refs/heads/main"]
+    error_message = "The plan role must trust the immutable subjects."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role.ci["deploy"].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == ["repo:octo@1/sample@2:environment:dev"]
+    error_message = "The deploy role must trust the immutable environment subject."
+  }
+}
+
+run "the_prefix_must_be_this_repository" {
+  command = plan
+
+  variables {
+    subject_prefix = "repo:someone@9/other@8"
+  }
+
+  expect_failures = [var.subject_prefix]
+}

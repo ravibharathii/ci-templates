@@ -59,6 +59,9 @@ jobs:
   `main`) and a `<prefix>-ci-deploy` role (one GitHub environment), with exact `sub`
   conditions and a guard policy that denies changes to those roles, OIDC providers, IAM users
   and access keys.
+- **Immutable subjects:** if `gh api repos/<owner>/<repo>/actions/oidc/customization/sub` shows
+  `"use_immutable_subject": true`, the token's `sub` starts with `repo:<owner>@<id>/<repo>@<id>`;
+  pass that `sub_claim_prefix` as `subject_prefix`, or AWS rejects every token.
 
 ## Self-test
 

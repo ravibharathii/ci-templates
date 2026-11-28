@@ -28,6 +28,23 @@ variable "github_repository" {
   }
 }
 
+variable "subject_prefix" {
+  description = <<-EOT
+    The start of the token's sub claim. Null: repo:<owner>/<name>. A repository with immutable
+    subjects puts the owner and repository IDs in it; pass the sub_claim_prefix that
+    `gh api repos/<owner>/<name>/actions/oidc/customization/sub` prints.
+  EOT
+  type        = string
+  default     = null
+  validation {
+    condition = var.subject_prefix == null || can(regex(
+      "^repo:${replace(split("/", var.github_repository)[0], ".", "\\.")}(@[0-9]+)?/${replace(split("/", var.github_repository)[1], ".", "\\.")}(@[0-9]+)?$",
+      var.subject_prefix
+    ))
+    error_message = "The prefix must name github_repository, optionally with its owner and repository IDs."
+  }
+}
+
 variable "oidc_provider_arn" {
   type = string
 }
@@ -59,12 +76,13 @@ variable "max_session_duration" {
 }
 
 locals {
-  issuer = "token.actions.githubusercontent.com"
+  issuer  = "token.actions.githubusercontent.com"
+  subject = coalesce(var.subject_prefix, "repo:${var.github_repository}")
   plan_subjects = concat(
-    ["repo:${var.github_repository}:pull_request"],
-    [for ref in var.plan_refs : "repo:${var.github_repository}:ref:${ref}"],
+    ["${local.subject}:pull_request"],
+    [for ref in var.plan_refs : "${local.subject}:ref:${ref}"],
   )
-  deploy_subjects = ["repo:${var.github_repository}:environment:${var.deploy_environment}"]
+  deploy_subjects = ["${local.subject}:environment:${var.deploy_environment}"]
   plan_name       = "${var.name_prefix}-ci-plan"
   deploy_name     = "${var.name_prefix}-ci-deploy"
 }
