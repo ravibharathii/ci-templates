@@ -1,0 +1,164 @@
+# Terraform deploy to one GitHub environment, through OIDC (no stored AWS keys).
+# The environment's protection rules (required reviewers, allowed branches) gate the job, and
+# the deploy role trusts only that environment. One deploy per environment at a time; a
+# running deploy is never cancelled (that could leave the state locked or half applied).
+# Order: pre-command, plan, policy-command on the plan, apply that exact plan, post-command.
+# Only the address and action of each change are logged; plan files never leave the runner.
+# Caller (the job needs id-token: write, contents: read):
+#   uses: <owner>/ci-templates/.github/workflows/terraform-deploy.yml@<sha>
+#   with: { environment: dev, directory: infra, aws-region: ... }
+#   secrets: { role-to-assume: ..., backend-config: ..., tfvars: ... }
+name: terraform-deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The GitHub environment (its rules gate the deploy; its secrets are available).
+        type: string
+        required: true
+      directory:
+        description: The Terraform root module, relative to the repository root.
+        type: string
+        required: true
+      aws-region:
+        type: string
+        required: true
+      terraform-version:
+        type: string
+        default: "1.15.8"
+      setup-uv:
+        description: Install uv (for commands written in Python).
+        type: boolean
+        default: false
+      python-version:
+        type: string
+        default: "3.13"
+      pre-command:
+        description: Optional shell command run from the repository root before the plan.
+        type: string
+        default: ""
+      policy-command:
+        description: Optional shell command run after the plan and before the apply; $PLAN_JSON is the plan as JSON. A non-zero exit stops the deploy.
+        type: string
+        default: ""
+      post-command:
+        description: Optional shell command run after the apply (for example, wait for health, smoke tests), with the same AWS credentials.
+        type: string
+        default: ""
+    secrets:
+      role-to-assume:
+        description: The ARN of the deploy role.
+        required: true
+      backend-config:
+        required: false
+      tfvars:
+        required: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-deploy-${{ inputs.environment }}-${{ inputs.directory }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: inputs.setup-uv
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.role-to-assume }}
+          role-session-name: deploy-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+
+      - name: Pre-command
+        if: inputs.pre-command != ''
+        env:
+          PRE_COMMAND: ${{ inputs.pre-command }}
+        run: bash -euo pipefail -c "$PRE_COMMAND"
+
+      - name: Plan (summary only)
+        env:
+          DIR: ${{ inputs.directory }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          BACKEND_CONFIG: ${{ secrets.backend-config }}
+          TFVARS: ${{ secrets.tfvars }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/terraform-deploy"
+          mkdir -p "$work"
+          init_args=(-input=false)
+          if [ -n "$BACKEND_CONFIG" ]; then
+            printf '%s\n' "$BACKEND_CONFIG" > "$work/backend.hcl"
+            init_args+=("-backend-config=$work/backend.hcl")
+          fi
+          plan_args=(-input=false -out="$work/plan.tfplan")
+          if [ -n "$TFVARS" ]; then
+            printf '%s\n' "$TFVARS" > "$work/vars.tfvars"
+            plan_args+=("-var-file=$work/vars.tfvars")
+          fi
+          terraform -chdir="$DIR" init "${init_args[@]}" >/dev/null
+          terraform -chdir="$DIR" plan "${plan_args[@]}" > "$work/plan.txt"
+          terraform -chdir="$DIR" show -json "$work/plan.tfplan" > "$work/plan.json"
+          {
+            echo "### Terraform deploy: \`$DIR\` to \`$ENVIRONMENT\`"
+            echo
+            echo "| Action | Resource |"
+            echo "| --- | --- |"
+            jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+              | "| `\(.change.actions | join(" then "))` | `\(.address)` |"' "$work/plan.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "PLAN_JSON=$work/plan.json" >> "$GITHUB_ENV"
+
+      - name: Policy
+        if: inputs.policy-command != ''
+        env:
+          POLICY_COMMAND: ${{ inputs.policy-command }}
+        run: bash -euo pipefail -c "$POLICY_COMMAND"
+
+      - name: Apply the reviewed plan
+        env:
+          DIR: ${{ inputs.directory }}
+        run: |
+          set -euo pipefail
+          apply_log="$RUNNER_TEMP/terraform-deploy/apply.txt"
+          status=0
+          terraform -chdir="$DIR" apply -input=false -no-color "$RUNNER_TEMP/terraform-deploy/plan.tfplan" \
+            > "$apply_log" 2>&1 || status=$?
+          # Only the per-resource progress lines and the totals; never the diff.
+          grep -E ': (Creating|Modifying|Destroying|Creation complete|Modifications complete|Destruction complete)|^Apply complete' "$apply_log" \
+            | sed -E 's/ \[id=[^]]*\]//' || true
+          if [ "$status" != 0 ]; then
+            grep -E '^(Error|│)' "$apply_log" || tail -20 "$apply_log"
+          fi
+          exit "$status"
+
+      - name: Post-command
+        if: inputs.post-command != ''
+        env:
+          POST_COMMAND: ${{ inputs.post-command }}
+        run: bash -euo pipefail -c "$POST_COMMAND"
+
+      - name: Remove the plan files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/terraform-deploy"

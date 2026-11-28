@@ -1,0 +1,172 @@
+# Terraform plan against the real account, through OIDC (no stored AWS keys).
+# Read-only: the plan role cannot write the state, so the plan runs with -lock=false.
+# The log, the job summary and the pull request comment show only the address and action of
+# each change. The plan text and files never leave the runner (a public repository's logs are
+# public, and a plan can hold variable values).
+# Caller (the job needs id-token: write, contents: read, pull-requests: write for the comment):
+#   uses: <owner>/ci-templates/.github/workflows/terraform-plan.yml@<sha>
+#   secrets: { role-to-assume: ..., backend-config: ..., tfvars: ... }
+name: terraform-plan
+
+on:
+  workflow_call:
+    inputs:
+      directory:
+        description: The Terraform root module, relative to the repository root.
+        type: string
+        required: true
+      aws-region:
+        type: string
+        required: true
+      terraform-version:
+        type: string
+        default: "1.15.8"
+      setup-uv:
+        description: Install uv (for a pre-command or policy-command written in Python).
+        type: boolean
+        default: false
+      python-version:
+        type: string
+        default: "3.13"
+      pre-command:
+        description: Optional shell command run from the repository root before the plan (for example, build an artifact the plan reads).
+        type: string
+        default: ""
+      policy-command:
+        description: Optional shell command run from the repository root after the plan; $PLAN_JSON is the plan as JSON. A non-zero exit fails the job.
+        type: string
+        default: ""
+      comment:
+        description: On a pull request, post the change list as a comment (updated in place).
+        type: boolean
+        default: true
+    secrets:
+      role-to-assume:
+        description: The ARN of the plan role.
+        required: true
+      backend-config:
+        description: The contents of a backend config file (bucket, region, ...). Empty for a module with a complete backend block.
+        required: false
+      tfvars:
+        description: The contents of a .tfvars file. Optional.
+        required: false
+    outputs:
+      changes:
+        description: The number of resources the plan would create, change, replace or delete.
+        value: ${{ jobs.plan.outputs.changes }}
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: inputs.setup-uv
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.role-to-assume }}
+          role-session-name: plan-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+          mask-aws-account-id: true
+
+      - name: Pre-command
+        if: inputs.pre-command != ''
+        env:
+          PRE_COMMAND: ${{ inputs.pre-command }}
+        run: bash -euo pipefail -c "$PRE_COMMAND"
+
+      - name: Plan (summary only)
+        id: plan
+        env:
+          DIR: ${{ inputs.directory }}
+          BACKEND_CONFIG: ${{ secrets.backend-config }}
+          TFVARS: ${{ secrets.tfvars }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/terraform-plan"
+          mkdir -p "$work"
+          init_args=(-input=false)
+          if [ -n "$BACKEND_CONFIG" ]; then
+            printf '%s\n' "$BACKEND_CONFIG" > "$work/backend.hcl"
+            init_args+=("-backend-config=$work/backend.hcl")
+          fi
+          plan_args=(-input=false -lock=false -out="$work/plan.tfplan")
+          if [ -n "$TFVARS" ]; then
+            printf '%s\n' "$TFVARS" > "$work/vars.tfvars"
+            plan_args+=("-var-file=$work/vars.tfvars")
+          fi
+          terraform -chdir="$DIR" init "${init_args[@]}" >/dev/null
+          # The plan text goes to a file on the runner, never to the log; errors still show.
+          terraform -chdir="$DIR" plan "${plan_args[@]}" > "$work/plan.txt"
+          terraform -chdir="$DIR" show -json "$work/plan.tfplan" > "$work/plan.json"
+          jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"])
+            | "| `\(.change.actions | join(" then "))` | `\(.address)` |"' "$work/plan.json" > "$work/changes.md"
+          changes="$(wc -l < "$work/changes.md" | tr -d ' ')"
+          {
+            echo "### Terraform plan: \`$DIR\`"
+            echo
+            if [ "$changes" = 0 ]; then
+              echo "No changes."
+            else
+              echo "$changes resource(s) would change."
+              echo
+              echo "| Action | Resource |"
+              echo "| --- | --- |"
+              cat "$work/changes.md"
+            fi
+          } | tee "$work/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$work/summary.md"
+          echo "changes=$changes" >> "$GITHUB_OUTPUT"
+          echo "PLAN_JSON=$work/plan.json" >> "$GITHUB_ENV"
+          echo "SUMMARY_FILE=$work/summary.md" >> "$GITHUB_ENV"
+
+      - name: Policy
+        if: inputs.policy-command != ''
+        env:
+          POLICY_COMMAND: ${{ inputs.policy-command }}
+        run: bash -euo pipefail -c "$POLICY_COMMAND"
+
+      - name: Comment on the pull request
+        if: always() && inputs.comment && github.event_name == 'pull_request' && env.SUMMARY_FILE != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DIR: ${{ inputs.directory }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = `<!-- terraform-plan:${process.env.DIR} -->`;
+            const body = `${marker}\n${fs.readFileSync(process.env.SUMMARY_FILE, 'utf8')}\n` +
+              `Run ${context.runId}, commit ${context.sha.slice(0, 7)}.`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const mine = comments.find((c) => c.user.type === 'Bot' && c.body.startsWith(marker));
+            if (mine) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Remove the plan files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/terraform-plan"

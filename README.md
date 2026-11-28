@@ -12,9 +12,15 @@ in `examples/`.
 | `node.yml` | `npm ci`, `npm audit`, then the npm scripts in order (lint, typecheck, test, build) | `working-directory`, `node-version`, `scripts`, `audit-level` |
 | `terraform-check.yml` | `fmt -check`, init without a backend, validate, `terraform test`, checkov | `root`, `directories`, `terraform-version`, `pre-command` |
 | `security.yml` | gitleaks over every commit, actionlint, the workflow policy | `workflows-directory` |
+| `terraform-plan.yml` | OIDC plan role, `plan -lock=false`, policy command, change list in the summary and a PR comment | `directory`, `aws-region`, `pre-command`, `policy-command`; secrets `role-to-assume`, `backend-config`, `tfvars` |
+| `terraform-deploy.yml` | in one GitHub environment: OIDC deploy role, plan, policy command, apply that plan, post-command; never cancelled | `environment`, `directory`, `aws-region`, `pre-command`, `policy-command`, `post-command`; same secrets |
 
-Planned: `terraform-plan.yml` and `terraform-deploy.yml` (OIDC), then `java.yml` (Maven) and
-`docker.yml` (ECR), then `static-site-deploy.yml` (S3 and CloudFront).
+Planned: `java.yml` (Maven) and `docker.yml` (ECR), then `static-site-deploy.yml` (S3 and
+CloudFront).
+
+**Plans in a public repository:** the log, the job summary and the PR comment show only each
+change's action and address. The plan text, plan file and JSON stay on the runner and are
+deleted; they are never uploaded as artifacts.
 
 ## Use
 
