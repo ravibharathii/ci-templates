@@ -1,0 +1,81 @@
+# Repository hygiene: secrets in any commit, workflow lint, and the workflow policy
+# (actions pinned by commit SHA, `permissions: {}` at the top, no pull_request_target).
+# Findings reviewed by the owner go in .gitleaksignore, one fingerprint per line.
+# Caller:
+#   uses: <owner>/ci-templates/.github/workflows/security.yml@<sha>
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      workflows-directory:
+        type: string
+        default: .github/workflows
+
+permissions: {}
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  ACTIONLINT_VERSION: 1.7.12
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+
+jobs:
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every commit, not just the tip
+          persist-credentials: false
+
+      - name: Install gitleaks and actionlint (checksums pinned here, not read from the release)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | sha256sum -c -
+          tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          curl -sSfLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Secrets in every commit
+        run: gitleaks git --redact --no-banner .
+
+      - name: Workflow lint
+        env:
+          DIR: ${{ inputs.workflows-directory }}
+        run: actionlint -color "$DIR"/*.yml
+
+      - name: Workflow policy
+        env:
+          DIR: ${{ inputs.workflows-directory }}
+        run: |
+          set -uo pipefail
+          failed=0
+          for file in "$DIR"/*.yml; do
+            if ! grep -qE '^permissions: \{\}' "$file"; then
+              echo "::error file=$file::the top-level permissions must be {}"; failed=1
+            fi
+            # As a trigger: "on: pull_request_target", "on: [push, pull_request_target]",
+            # a "pull_request_target:" key, or a "- pull_request_target" list item.
+            if grep -qE '^"?on"?:.*pull_request_target|^[[:space:]]*pull_request_target[[:space:]]*:|^[[:space:]]*-[[:space:]]*pull_request_target[[:space:]]*$' "$file"; then
+              echo "::error file=$file::pull_request_target runs fork code with this repository's rights"; failed=1
+            fi
+            while IFS= read -r ref; do
+              case "$ref" in
+                ./*) continue ;; # a workflow or action in the same repository and commit
+              esac
+              if ! grep -qE '@[0-9a-f]{40}$' <<< "$ref"; then
+                echo "::error file=$file::not pinned to a commit SHA: $ref"; failed=1
+              fi
+            done < <(grep -E '^[[:space:]]*(-[[:space:]]+)?uses:' "$file" \
+              | sed -E 's/^[^u]*uses:[[:space:]]*//; s/[[:space:]]+#.*$//; s/["'"'"']//g')
+          done
+          [ "$failed" = 0 ] && echo "workflow policy: ok"
+          exit "$failed"

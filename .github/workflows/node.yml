@@ -1,0 +1,97 @@
+# Node.js with npm: audit, lint, type check, tests, build. The coverage threshold lives in the
+# project's own test configuration (for example vitest.config.ts), so `npm test` enforces it.
+# Caller:
+#   uses: <owner>/ci-templates/.github/workflows/node.yml@<sha>
+#   with: { working-directory: frontend, node-version: "22" }
+name: node
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder with package.json and package-lock.json, relative to the repository root.
+        type: string
+        default: "."
+      node-version:
+        type: string
+        default: "22"
+      audit-level:
+        description: npm audit fails at this severity or above. Empty to skip.
+        type: string
+        default: high
+      scripts:
+        description: npm scripts run in order, one per line. A script missing from package.json fails the job.
+        type: string
+        default: |
+          lint
+          typecheck
+          test
+          build
+      test-script:
+        description: The script whose failure the self-test expects.
+        type: string
+        default: test
+      expect-test-failure:
+        description: Only for the template's own self-test. The job passes only if the test script fails.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci --no-fund
+
+      - name: Audit
+        if: inputs.audit-level != ''
+        env:
+          AUDIT_LEVEL: ${{ inputs.audit-level }}
+        run: npm audit --audit-level="$AUDIT_LEVEL"
+
+      - name: Scripts
+        id: scripts
+        continue-on-error: ${{ inputs.expect-test-failure }}
+        env:
+          SCRIPTS: ${{ inputs.scripts }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
+        run: |
+          set -euo pipefail
+          echo "test_failed=false" >> "$GITHUB_OUTPUT"
+          while IFS= read -r script; do
+            [ -z "$script" ] && continue
+            echo "::group::npm run $script"
+            if ! npm run "$script"; then
+              echo "::endgroup::"
+              [ "$script" = "$TEST_SCRIPT" ] && echo "test_failed=true" >> "$GITHUB_OUTPUT"
+              echo "npm run $script failed"
+              exit 1
+            fi
+            echo "::endgroup::"
+          done <<< "$SCRIPTS"
+
+      - name: Self-test, the test script must have failed
+        if: inputs.expect-test-failure
+        env:
+          TEST_FAILED: ${{ steps.scripts.outputs.test_failed }}
+        run: |
+          echo "test script failed: $TEST_FAILED"
+          test "$TEST_FAILED" = "true"

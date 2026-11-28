@@ -1,0 +1,21 @@
+{
+  "name": "sample",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A tiny project the node.yml template is tested against.",
+  "type": "module",
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --coverage",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.35.0",
+    "@vitest/coverage-v8": "^5.1.0",
+    "eslint": "^9.35.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.40.0",
+    "vitest": "^5.1.0"
+  }
+}

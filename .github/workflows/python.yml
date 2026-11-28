@@ -1,0 +1,99 @@
+# Python with uv: lint, type check, tests with a branch-coverage threshold.
+# Caller:
+#   uses: <owner>/ci-templates/.github/workflows/python.yml@<sha>
+#   with: { working-directory: backend, python-version: "3.13", coverage: 100 }
+name: python
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder with pyproject.toml and uv.lock, relative to the repository root.
+        type: string
+        default: "."
+      python-version:
+        type: string
+        default: "3.13"
+      coverage:
+        description: Minimum statement and branch coverage, in percent.
+        type: number
+        default: 100
+      setup-command:
+        description: Optional shell command run from the repository root before the tests (for example, start a local database).
+        type: string
+        default: ""
+      lint-command:
+        type: string
+        default: uv run ruff check .
+      typecheck-command:
+        description: Empty to skip.
+        type: string
+        default: uv run mypy
+      test-command:
+        description: The coverage threshold is appended as --cov-fail-under.
+        type: string
+        default: uv run pytest --cov --cov-branch
+      expect-test-failure:
+        description: Only for the template's own self-test. The job passes only if the tests fail.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: ${{ inputs.python-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Setup
+        if: inputs.setup-command != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -euo pipefail -c "$SETUP_COMMAND"
+
+      - name: Lint
+        if: inputs.lint-command != ''
+        env:
+          LINT_COMMAND: ${{ inputs.lint-command }}
+        run: bash -euo pipefail -c "$LINT_COMMAND"
+
+      - name: Type check
+        if: inputs.typecheck-command != ''
+        env:
+          TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
+        run: bash -euo pipefail -c "$TYPECHECK_COMMAND"
+
+      - name: Tests with coverage
+        id: tests
+        continue-on-error: ${{ inputs.expect-test-failure }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+          COVERAGE: ${{ inputs.coverage }}
+        run: bash -euo pipefail -c "$TEST_COMMAND --cov-fail-under=$COVERAGE"
+
+      - name: Self-test, the tests must have failed
+        if: inputs.expect-test-failure
+        env:
+          OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          echo "tests outcome: $OUTCOME"
+          test "$OUTCOME" = "failure"
